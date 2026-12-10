@@ -43,7 +43,7 @@ fi
 bypassed=0
 for raw in \
   "/internal/./dispatch-send" \
-  "//internal/dispatch-send" \
+  "/internal/%2e/dispatch-send" \
   "/INTERNAL/dispatch-send" \
   "/internal/dispatch-send;x=1" \
   "/internal/dispatch-send/"; do
@@ -51,13 +51,11 @@ for raw in \
   if echo "$out" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("dispatched") is True else 1)' 2>/dev/null; then
     bypassed=$((bypassed + 1))
   else
-    echo "NOTE: variant did not bypass: ${raw} -> ${out}" >&2
+    echo "FAIL: crafted URL did not bypass the edge block on vulnerable main: ${raw} -> ${out}" >&2
+    exit 1
   fi
 done
-if [[ "$bypassed" -lt 1 ]]; then
-  echo "FAIL: expected at least one crafted URL to bypass the edge block and dispatch, none did" >&2
-  exit 1
-fi
+echo "All 5 crafted URLs bypassed the edge block."
 
 post_events="$(q_events)"
 if [[ "$post_events" -le "$pre_events" ]]; then
