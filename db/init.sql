@@ -45,6 +45,23 @@ CREATE TABLE access_audit_logs (
 );
 
 -- アプリ接続ロール。
--- main（脆弱構成）：過大権限（スーパーユーザー）のまま運用している状態を再現する。
-CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
-ALTER ROLE portal_app SUPERUSER;
+-- solution（修正構成）：非スーパーユーザーの最小権限に絞る。
+CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+
+-- 既定の PUBLIC 権限を整理し、必要な権限だけを明示的に付与する。
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO portal_app;
+
+-- 公開一覧は参照のみ。
+GRANT SELECT ON broadcast_campaigns TO portal_app;
+
+-- 配信記録は参照と追記のみ（削除・更新は与えない）。
+GRANT SELECT, INSERT ON dispatch_events TO portal_app;
+GRANT USAGE ON SEQUENCE dispatch_events_event_id_seq TO portal_app;
+
+-- 監査ログは参照と追記のみ（改ざん防止のため削除・更新は与えない）。
+GRANT SELECT, INSERT ON access_audit_logs TO portal_app;
+GRANT USAGE ON SEQUENCE access_audit_logs_log_id_seq TO portal_app;
+
+-- 内部コネクタの署名シークレット表には一切の権限を与えない（参照不可）。
+-- （internal_connector_secrets への GRANT は意図的に行わない）

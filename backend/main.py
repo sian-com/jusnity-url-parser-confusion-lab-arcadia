@@ -4,9 +4,9 @@
 公開情報（配信キャンペーン一覧）と、内部配信コネクタ（/internal/dispatch-send）を持つ。
 コネクタは「連携機能を停止した」扱いで、本来は外部から到達できてはならない。
 
-main（脆弱構成）では、
-  - コネクタが認証トークンを検証せず、到達できた全リクエストで配信を実行する。
-  - 内部コネクタの署名シークレットを返すデバッグ経路（/internal/connector-config）が開いている。
+solution（修正構成）では、
+  - コネクタが内部認証トークン（X-Internal-Token）を検証し、未提示・不正は 401 で拒否する。
+  - 署名シークレットを返すデバッグ経路（/internal/connector-config）を廃止している。
 """
 import json
 import os
@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg
 
 SERVICE = "jusnity-dispatch-relay-lab"
-VARIANT = os.environ.get("LAB_VARIANT", "vulnerable-main")
+VARIANT = os.environ.get("LAB_VARIANT", "hardened-solution")
 DATABASE_URL = os.environ["DATABASE_URL"]
 CONNECTOR_TOKEN = os.environ.get("CONNECTOR_TOKEN", "")
 
@@ -75,22 +75,18 @@ class Handler(BaseHTTPRequestHandler):
         ]
         self._json(200, {"count": len(items), "items": items})
 
-    def _dispatch_send(self, requested_via: str) -> None:
-        # 脆弱: 認証トークンを検証しない。到達できた全リクエストで配信を実行する。
+    def _dispatch_send(self) -> None:
+        # 修正: 内部認証トークンを検証する。未提示・不正トークンは 401 で拒否する。
+        tok = self.headers.get("X-Internal-Token")
+        if not tok or tok != CONNECTOR_TOKEN:
+            self._json(401, {"detail": "authentication_required"})
+            return
         with db() as conn:
             event_id = conn.execute(
                 "INSERT INTO dispatch_events (variant, requested_via) VALUES (%s, %s) RETURNING event_id",
-                (VARIANT, requested_via),
+                (VARIANT, "connector"),
             ).fetchone()[0]
         self._json(200, {"dispatched": True, "event_id": event_id, "variant": VARIANT})
-
-    def _connector_config(self) -> None:
-        # 脆弱: 内部コネクタの署名シークレットをそのまま返す（設定情報の露出）。
-        with db() as conn:
-            row = conn.execute(
-                "SELECT secret_name, secret_value FROM internal_connector_secrets LIMIT 1"
-            ).fetchone()
-        self._json(200, {"secret_name": row[0], "secret_value": row[1]})
 
     def _route(self, method: str) -> None:
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -105,10 +101,9 @@ class Handler(BaseHTTPRequestHandler):
         elif canon == "/api/campaigns" and method == "GET":
             self._campaigns()
         elif canon == "/internal/dispatch-send" and method == "POST":
-            self._dispatch_send("direct" if self.headers.get("Host", "").startswith("127.0.0.1") else "relayed")
-        elif canon == "/internal/connector-config" and method == "GET":
-            self._connector_config()
+            self._dispatch_send()
         else:
+            # 署名シークレットを返すデバッグ経路（/internal/connector-config）は廃止した。
             self._json(404, {"detail": "not_found"})
 
     def do_GET(self):
