@@ -1,0 +1,44 @@
+name: jusnity-lab-b2-20-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: relay_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d relay_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/relay_portal
+      LAB_VARIANT: vulnerable-main
+      CONNECTOR_TOKEN: demo_internal_connector_token_change_me
+    depends_on:
+      db:
+        condition: service_healthy
+    # 設定漏れ：エッジを経由しないバックエンド直通ポートがホスト側に開いたままになっている
+    ports:
+      - "127.0.0.1:${LAB_DIRECT_PORT:-18661}:8000"
+
+  edge:
+    build: ./edge
+    environment:
+      DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/relay_portal
+      LAB_VARIANT: vulnerable-main
+      BACKEND_HOST: backend
+      BACKEND_PORT: "8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${LAB_PORT:-18660}:8000"
