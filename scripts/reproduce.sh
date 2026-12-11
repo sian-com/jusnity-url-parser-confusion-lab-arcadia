@@ -13,7 +13,12 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "=== [0] Checking that ${BASE_URL} belongs to this Compose project, then waiting for readiness ==="
 # 公開入口のポートが、このディレクトリの Compose プロジェクトの edge に割り当てられているかを確かめる。
 # 別のラボ（別プロジェクト）が同じポートで動いていると、HTTP と DB の確認先が食い違うため止める。
-edge_cid="$(docker compose ps -q edge 2>/dev/null || true)"
+# コンテナは Compose のラベルで探す（このディレクトリの Compose プロジェクト名で絞る）。
+PROJECT="$(docker compose config --format json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])' 2>/dev/null || true)"
+edge_cid=""
+if [[ -n "$PROJECT" ]]; then
+  edge_cid="$(docker container ls -q --no-trunc --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=edge" 2>/dev/null || true)"
+fi
 if [[ -z "$edge_cid" ]]; then
   echo "ERROR: the edge container of this Compose project is not running. Run 'docker compose up -d --build' here first." >&2
   exit 1

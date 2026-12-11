@@ -75,7 +75,7 @@ docker compose up -d --build
 
 1. **URL解釈の統一層**：`edge` の遮断判定を `backend` と同一の正準化（パーセントデコード・`;` パラメータ除去・`.`／`..` 解決・余分なスラッシュの畳み込み・小文字化）に揃え、正準化後に `/internal/` 配下へ向かう外部リクエストを一律 `403`（`{"detail": "blocked_integration"}`）で拒否し、`backend` へは正準化したパスだけを転送すること。パーセントデコードは信頼境界ごとに一度だけとし、デコード後にも `%` が残るパス（`/%2569nternal/...` のような二重エンコードなど、転送先でもう一度デコードされると別の意味に変わる入力）は拒否すること。外部から届いた `X-Internal-Token` は backend へ転送しないこと。正常系（`/api/campaigns` の公開一覧）は `200` のまま保つこと。
 2. **コネクタ認証・シークレット層**：`backend` の `/internal/dispatch-send` で内部認証トークン（`X-Internal-Token`）を検証し、未提示・不正トークンは `401`（`{"detail": "authentication_required"}`）で拒否すること。正しいトークンでは配信が成立すること（内部の正常系を壊さない）。署名シークレットを返すデバッグ経路 `/internal/connector-config` は廃止（`404`）し、シークレットを応答へ出さないこと。
-3. **構成・ネットワーク・DB最小権限層**：`docker-compose.yml` のバックエンド直通ポート（`:18661`）を閉じて edge 経由のみとし、`db`・`backend` をホストへ公開しないネットワーク分離を行い、`db/init.sql` のアプリ接続ロール `portal_app` から `SUPERUSER` を外し、内部秘密表 `internal_connector_secrets` の参照権と不要な `DELETE` 権限を与えない最小権限にすること（`solution` では、さらに edge の監査追記用ロールと backend の配信記録用ロールを分けている）。
+3. **構成・ネットワーク・DB最小権限層**：`docker-compose.yml` のバックエンド直通ポート（`:18661`）を閉じて edge 経由のみとし、`db`・`backend` をホストへ公開しないネットワーク分離を行い、`db/init.sql` のアプリ接続ロール `portal_app` から `SUPERUSER` を外し、内部秘密表 `internal_connector_secrets` の参照権と、配信記録 `dispatch_events`・監査ログ `access_audit_logs` の更新（`UPDATE`）・削除（`DELETE`・`TRUNCATE`）の権限や表の所有権を与えない最小権限にすること（`SET ROLE` で切り替えられる別のロールを経由した権限も含む。`solution` では、さらに edge の監査追記用ロールと backend の配信記録用ロールを分けている）。
 4. **運用・監査ログ記録層**：公開一覧の取得（許可）と内部コネクタ経路への外部アクセス（拒否）の両方について、要求1件につき1行、個人情報本文・トークン・シークレットを含めずに `access_audit_logs` テーブルへ監査ログ（`actor_ref`, `endpoint_kind`, `target_ref`, `decision`, `returned_count`）を記録すること。URL のパス・クエリ・ヘッダーの値はそのまま記録せず、経路は固定の種別名（例：`/internal/*`）にすること。監査の記録に失敗したときの応答方針も決めること（`solution` では `503` を返して処理を止める）。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
@@ -94,7 +94,7 @@ docker compose down -v
 
 ### 4. `solution` の検証範囲と残る権限
 
-- **確かめていること**：`verify_fixed.sh` は、変形URL・二重エンコードURLを正しいトークン付きで送っても `403`／`400` で止まり `dispatch_events` が増えないこと、正しいトークンでは backend 内部から配信できること、ホストへ公開されたポートが `edge` の `127.0.0.1` だけであること、各接続ロールで許可していない操作が SQLSTATE `42501` で拒否されること、監査ログが要求と1対1で残り投入した目印の値を含まないこと、監査の書き込み権限を一時的に外すと `503` になり処理が進まないこと、を実際の要求とDBへの問い合わせで確かめます。
+- **確かめていること**：`verify_fixed.sh` は、変形URL・二重エンコードURLを正しいトークン付きで送っても `403`／`400` で止まり `dispatch_events` が増えないこと、正しいトークンでは backend 内部から配信できること、外部から付けた `X-Internal-Token` の値が backend に届かないこと（backend のネットワーク名前空間を共有する一時コンテナを backend と同じイメージ・`NET_RAW` 権限で起動し、backend に届くパケットを観測する。edge から backend へ直接送る目印が見えなければ失敗にする）、ホストへ公開されたポートが `edge` の `127.0.0.1` だけであること、各接続ロールで許可していない操作（秘密表の参照、配信記録・監査ログの更新・削除・`TRUNCATE` など）が SQLSTATE `42501` で拒否され、どちらのロールも表の所有者ではなく `SET ROLE` で権限の大きいロールへ切り替えられないこと、監査ログが要求と1対1で残り投入した目印の値を含まないこと、監査の書き込み権限を一時的に外すと `503` になり処理が進まないこと、を実際の要求とDBへの問い合わせで確かめます。
 - **残る権限**：`portal_app`（backend）は `broadcast_campaigns` の全列の参照、`dispatch_events` への追記と `event_id` 列の参照だけを持ちます。`edge_audit_writer`（edge）は `broadcast_campaigns` の参照と `access_audit_logs` への追記だけを持ちます。どちらも PostgreSQL の既定どおり `pg_catalog` などのシステムカタログは読めます。
 - **確かめていないこと**：`edge` は外部向けのネットワークにもつながっているため、`edge` からの外向き通信は止めていません（`backend`・`db` は `internal: true` のネットワークだけにつないでいます）。監査ログの改ざん検知（署名・外部への転送）、接続元IPの限定、アクセス頻度の制限は実装していません。
 
