@@ -19,8 +19,17 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== [0] Checking that ${BASE_URL} belongs to this Compose project, then waiting for readiness ==="
+# このディレクトリの Compose プロジェクト名を取り、コンテナは Compose のラベルで探す。
+PROJECT="$(docker compose config --format json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])' 2>/dev/null || true)"
+if [[ -z "$PROJECT" ]]; then
+  echo "ERROR: could not read the Compose project name in $(pwd)" >&2
+  exit 1
+fi
+cid_of() {
+  docker container ls -q --no-trunc --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1"
+}
 for svc in db backend edge; do
-  if [[ -z "$(docker compose ps -q "$svc" 2>/dev/null || true)" ]]; then
+  if [[ -z "$(cid_of "$svc" 2>/dev/null || true)" ]]; then
     echo "ERROR: the ${svc} container of this Compose project is not running. Run 'docker compose up -d --build' here first." >&2
     exit 1
   fi
@@ -144,6 +153,69 @@ PY
 done
 echo "PASS [1]: ${n_block} crafted URLs -> 403 and ${n_ambig} double-encoded URLs -> 400, all sent with a valid token; dispatch_events unchanged (${pre_events}); public list returns exactly 4 public-field items for 3 spellings."
 
+# 外部から届いた X-Internal-Token が backend へ転送されないこと。backend のネットワーク名前空間を共有する
+# 一時コンテナで backend に届くパケットを観測し、許可される経路に付けた乱数の値が現れないことを確かめる。
+# 正の対照として、edge から backend へ直接送る停止用の目印が観測できなければ失敗にする。
+fwd_mark="f$(marker)"
+stop_mark="s$(marker)"
+backend_image="$(docker inspect --type container --format '{{.Image}}' "$(cid_of backend)")"
+cat > "$TMP_DIR/sniff.py" <<'SNIFF'
+import select, socket, sys, time
+deadline = time.time() + float(sys.argv[1])
+stop = sys.argv[2].encode()
+marks = [m.encode() for m in sys.argv[3:]]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+print("READY", flush=True)
+seen, stopped = set(), False
+while time.time() < deadline:
+    r, _, _ = select.select([s], [], [], 0.5)
+    if not r:
+        continue
+    pkt = s.recv(65535)
+    for m in marks:
+        if m in pkt:
+            seen.add(m.decode())
+    if stop in pkt:
+        stopped = True
+        break
+print("RESULT " + ("stop" if stopped else "timeout") + " " + ",".join(sorted(seen)), flush=True)
+SNIFF
+docker run --rm -i --network "container:$(cid_of backend)" --user 0 --cap-add NET_RAW --entrypoint python3 \
+  "$backend_image" -u - 30 "$stop_mark" "$fwd_mark" < "$TMP_DIR/sniff.py" > "$TMP_DIR/sniff.out" 2> "$TMP_DIR/sniff.err" &
+sniff_pid=$!
+sniff_ready=0
+for _ in $(seq 1 50); do
+  if grep -q '^READY$' "$TMP_DIR/sniff.out" 2>/dev/null; then sniff_ready=1; break; fi
+  sleep 0.2
+done
+if [[ "$sniff_ready" -ne 1 ]]; then
+  kill "$sniff_pid" 2>/dev/null || true
+  echo "ERROR: could not start the packet observer next to backend ($(cat "$TMP_DIR/sniff.err"))" >&2
+  exit 1
+fi
+fwd_codes=()
+fwd_codes+=("$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "X-Internal-Token: ${fwd_mark}" "${BASE_URL}/api/campaigns")")
+fwd_codes+=("$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "X-Internal-Token: ${fwd_mark}" "${BASE_URL}/api/campaigns?page=1")")
+fwd_codes+=("$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "X-Internal-Token: ${fwd_mark}" -X POST "${BASE_URL}/api/campaigns")")
+fwd_codes+=("$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "X-Internal-Token: ${fwd_mark}" "${BASE_URL}/api/other")")
+# 停止用の目印（正の対照）：edge から backend へ直接送る
+docker compose exec -T edge python3 -c 'import sys, urllib.request; urllib.request.urlopen(urllib.request.Request("http://backend:8000/ready", headers={"X-Internal-Token": sys.argv[1]}), timeout=5).read()' "$stop_mark"
+wait "$sniff_pid" || true
+sniff_result="$(grep '^RESULT ' "$TMP_DIR/sniff.out" || true)"
+if [[ "${fwd_codes[*]}" != "200 200 404 404" ]]; then
+  echo "FAIL: forwarded requests expected 200 200 404 404 (list, list with query, POST list, unknown route), got ${fwd_codes[*]}" >&2
+  exit 1
+fi
+if [[ "$sniff_result" != "RESULT stop "* ]]; then
+  echo "FAIL: the packet observer did not see the control marker sent from edge to backend (${sniff_result:-no result}); cannot verify token forwarding" >&2
+  exit 1
+fi
+if [[ "$sniff_result" == *"$fwd_mark"* ]]; then
+  echo "FAIL: an external X-Internal-Token value reached backend through edge" >&2
+  exit 1
+fi
+echo "PASS [1b]: an external X-Internal-Token value sent on 4 forwarded requests never reached backend (observer saw the control marker from edge)."
+
 echo "=== [2] Layer 2: Connector requires a valid internal token; config/secret route removed; valid token still works ==="
 # edge コンテナから backend へ直接（内部ネットワーク経由で）認証を検証する
 docker compose exec -T edge python3 - <<'PY'
@@ -209,20 +281,24 @@ if [[ "$direct_rc" != "7" ]]; then
   exit 1
 fi
 
-api_cid="$(docker compose ps -q backend)"
-db_cid="$(docker compose ps -q db)"
-edge_cid="$(docker compose ps -q edge)"
+api_cid="$(cid_of backend)"
+db_cid="$(cid_of db)"
+edge_cid="$(cid_of edge)"
 python3 - "$api_cid" "$db_cid" "$edge_cid" "$PORT" <<'PY'
 import json, subprocess, sys
 backend_cid, db_cid, edge_cid, port = sys.argv[1:5]
+# 環境変数は取らず、ネットワークと公開ポートの項目だけを取り出す。
+FMT = '{"HostConfig":{"NetworkMode":{{json .HostConfig.NetworkMode}}},"NetworkSettings":{"Ports":{{json .NetworkSettings.Ports}},"Networks":{{json .NetworkSettings.Networks}}}}'
 def inspect(cid):
-    p = subprocess.run(["docker", "inspect", cid], capture_output=True, text=True)
+    if not cid:
+        sys.exit("FAIL: a container id is empty")
+    p = subprocess.run(["docker", "inspect", "--type", "container", "--format", FMT, cid], capture_output=True, text=True)
     if p.returncode != 0:
         sys.exit(f"FAIL: docker inspect {cid} failed: {p.stderr.strip()}")
     data = json.loads(p.stdout)
-    if len(data) != 1:
-        sys.exit(f"FAIL: docker inspect {cid} returned {len(data)} objects")
-    return data[0]
+    if not isinstance(data, dict):
+        sys.exit(f"FAIL: docker inspect {cid} returned an unexpected object")
+    return data
 info = {name: inspect(cid) for name, cid in (("backend", backend_cid), ("db", db_cid), ("edge", edge_cid))}
 for name, d in info.items():
     if d["HostConfig"].get("NetworkMode") == "host":
@@ -284,6 +360,15 @@ for role in portal_app edge_audit_writer; do
   expect_sql "$role" 42501 delete_audit "DELETE FROM access_audit_logs"
   expect_sql "$role" 42501 update_audit "UPDATE access_audit_logs SET decision = 'allowed'"
   expect_sql "$role" 42501 select_audit "SELECT decision FROM access_audit_logs LIMIT 1"
+  expect_sql "$role" 42501 truncate_event "TRUNCATE dispatch_events"
+  expect_sql "$role" 42501 truncate_audit "TRUNCATE access_audit_logs"
+  # ロール自身と、SET ROLE で使える全ロール（継承の有無を問わない）に、スーパーユーザー・表の所有者・
+  # 更新（列単位を含む）・削除・TRUNCATE の権限が無いことをカタログで確かめる。
+  excess="$(pg "SELECT coalesce(string_agg(DISTINCT r.rolname || ':' || c.relname, ','), '') FROM pg_roles r CROSS JOIN pg_class c WHERE pg_has_role('${role}', r.oid, 'MEMBER') AND c.oid IN ('public.dispatch_events'::regclass, 'public.access_audit_logs'::regclass, 'public.internal_connector_secrets'::regclass) AND (r.rolsuper OR c.relowner = r.oid OR has_any_column_privilege(r.oid, c.oid, 'UPDATE') OR has_table_privilege(r.oid, c.oid, 'DELETE, TRUNCATE'));")"
+  if [[ "$excess" != "" ]]; then
+    echo "FAIL: ${role} can reach owner/superuser/update/delete/truncate rights through ${excess}" >&2
+    exit 1
+  fi
 done
 # backend：配信記録の追記は可・他列の参照と監査の追記は不可
 expect_sql portal_app OK insert_event "INSERT INTO dispatch_events (variant, requested_via) VALUES ('probe', 'probe') RETURNING event_id"
@@ -292,7 +377,7 @@ expect_sql portal_app 42501 insert_audit "INSERT INTO access_audit_logs (endpoin
 # edge：監査の追記は可・配信記録の作成は不可
 expect_sql edge_audit_writer OK insert_audit "INSERT INTO access_audit_logs (endpoint_kind, target_ref, decision) VALUES ('probe', 'probe', 'probe')"
 expect_sql edge_audit_writer 42501 insert_event "INSERT INTO dispatch_events (variant, requested_via) VALUES ('probe', 'probe')"
-echo "PASS [3b]: PID 1 non-root in backend/edge; backend->portal_app, edge->edge_audit_writer, both non-superuser; ${n_denied} unauthorized DB operations denied (42501); required inserts still work."
+echo "PASS [3b]: PID 1 non-root in backend/edge; backend->portal_app, edge->edge_audit_writer, both non-superuser and neither owns nor can SET ROLE into update/delete/truncate rights; ${n_denied} unauthorized DB operations denied (42501); required inserts still work."
 
 echo "=== [4] Layer 4: Exact 1-to-1 audit rows with fixed route names (no path/query/header values), and fail-closed on audit failure ==="
 m_query="$(marker)"; m_header="$(marker)"; m_query2="$(marker)"; m_path="$(marker)"; m_path2="$(marker)"
