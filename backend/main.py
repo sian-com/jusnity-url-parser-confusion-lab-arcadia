@@ -7,7 +7,9 @@
 solution（修正構成）では、
   - コネクタが内部認証トークン（X-Internal-Token）を検証し、未提示・不正は 401 で拒否する。
   - 署名シークレットを返すデバッグ経路（/internal/connector-config）を廃止している。
+  - 一度デコードした後にも '%' が残るパスは 400 で拒否する（edge と同じ規則。多層防御）。
 """
+import hmac
 import json
 import os
 import urllib.parse
@@ -21,9 +23,15 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 CONNECTOR_TOKEN = os.environ.get("CONNECTOR_TOKEN", "")
 
 
+class AmbiguousPath(ValueError):
+    """一度デコードした後にも % が残るパス。"""
+
+
 def canonicalize(raw_path: str) -> str:
     path = raw_path.split("?", 1)[0]
     path = urllib.parse.unquote(path)
+    if "%" in path:
+        raise AmbiguousPath(raw_path)
     out: list[str] = []
     for seg in path.split("/"):
         seg = seg.split(";", 1)[0]
@@ -78,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch_send(self) -> None:
         # 修正: 内部認証トークンを検証する。未提示・不正トークンは 401 で拒否する。
         tok = self.headers.get("X-Internal-Token")
-        if not tok or tok != CONNECTOR_TOKEN:
+        # トークン未設定のまま起動した場合も含め、一致しなければ拒否する（比較は定数時間）。
+        if not CONNECTOR_TOKEN or not tok or not hmac.compare_digest(tok.encode("utf-8"), CONNECTOR_TOKEN.encode("utf-8")):
             self._json(401, {"detail": "authentication_required"})
             return
         with db() as conn:
@@ -92,7 +101,11 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length:
             self.rfile.read(length)
-        canon = canonicalize(self.path)
+        try:
+            canon = canonicalize(self.path)
+        except AmbiguousPath:
+            self._json(400, {"detail": "ambiguous_path"})
+            return
 
         if canon == "/ready" and method == "GET":
             self._ready()

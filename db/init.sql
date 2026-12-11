@@ -45,23 +45,28 @@ CREATE TABLE access_audit_logs (
 );
 
 -- アプリ接続ロール。
--- solution（修正構成）：非スーパーユーザーの最小権限に絞る。
+-- solution（修正構成）：非スーパーユーザーにし、edge と backend で接続ロールを分けて
+-- それぞれに必要な操作だけを与える（edge＝監査の追記、backend＝配信の記録）。
 CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+CREATE ROLE edge_audit_writer LOGIN PASSWORD 'edge_audit_writer_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
 
 -- 既定の PUBLIC 権限を整理し、必要な権限だけを明示的に付与する。
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO portal_app;
+GRANT USAGE ON SCHEMA public TO portal_app, edge_audit_writer;
 
--- 公開一覧は参照のみ。
-GRANT SELECT ON broadcast_campaigns TO portal_app;
+-- 公開一覧は参照のみ（edge は /ready の件数確認にだけ使う）。
+GRANT SELECT ON broadcast_campaigns TO portal_app, edge_audit_writer;
 
--- 配信記録は参照と追記のみ（削除・更新は与えない）。
-GRANT SELECT, INSERT ON dispatch_events TO portal_app;
+-- backend（portal_app）：配信記録は追記と、RETURNING で使う event_id 列の参照だけ（削除・更新・他列の参照は与えない）。
+-- 監査ログ表には一切の権限を与えない（backend から監査行を書けない・消せない）。
+GRANT INSERT ON dispatch_events TO portal_app;
+GRANT SELECT (event_id) ON dispatch_events TO portal_app;
 GRANT USAGE ON SEQUENCE dispatch_events_event_id_seq TO portal_app;
 
--- 監査ログは参照と追記のみ（改ざん防止のため削除・更新は与えない）。
-GRANT SELECT, INSERT ON access_audit_logs TO portal_app;
-GRANT USAGE ON SEQUENCE access_audit_logs_log_id_seq TO portal_app;
+-- edge（edge_audit_writer）：監査ログは追記だけ（参照・削除・更新は与えない）。
+-- 配信記録表には一切の権限を与えない（edge から配信イベントを作れない）。
+GRANT INSERT ON access_audit_logs TO edge_audit_writer;
+GRANT USAGE ON SEQUENCE access_audit_logs_log_id_seq TO edge_audit_writer;
 
--- 内部コネクタの署名シークレット表には一切の権限を与えない（参照不可）。
+-- 内部コネクタの署名シークレット表には、どちらのロールにも一切の権限を与えない（参照不可）。
 -- （internal_connector_secrets への GRANT は意図的に行わない）

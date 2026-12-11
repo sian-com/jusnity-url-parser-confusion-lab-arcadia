@@ -35,7 +35,8 @@ services:
   edge:
     build: ./edge
     environment:
-      DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/relay_portal
+      # edge は監査の追記専用ロールで接続する（backend とロールを共有しない）。
+      DATABASE_URL: postgresql://edge_audit_writer:edge_audit_writer_demo_pass@db:5432/relay_portal
       LAB_VARIANT: hardened-solution
       BACKEND_HOST: backend
       BACKEND_PORT: "8000"
